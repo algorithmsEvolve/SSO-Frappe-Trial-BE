@@ -10,6 +10,7 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use RuntimeException;
@@ -19,18 +20,22 @@ class IarpiAuthController extends Controller
     public function redirect(Request $request): RedirectResponse
     {
         $state = Str::random(40);
-
-        $request->session()->put('iarpi_oauth_state', $state);
+        $payload = base64_encode(json_encode([
+            'state' => $state,
+            'ts' => time(),
+        ]));
+        $signature = hash_hmac('sha256', $payload, config('app.key'));
+        $token = $payload . '.' . $signature;
 
         $query = http_build_query([
             'client_id' => config('services.iarpi.client_id'),
             'redirect_uri' => config('services.iarpi.redirect_uri'),
             'response_type' => 'code',
             'scope' => config('services.iarpi.scope', 'openid all'),
-            'state' => $state,
+            'state' => $token,
         ]);
 
-        return redirect()->away($this->iarpiUrl('/api/method/frappe.integrations.oauth2.authorize').'?'.$query);
+        return redirect()->away($this->iarpiUrl('/api/method/frappe.integrations.oauth2.authorize') . '?' . $query);
     }
 
     public function callback(Request $request): RedirectResponse
@@ -38,20 +43,36 @@ class IarpiAuthController extends Controller
         $frontendCallback = config('services.frontend.callback_url', 'http://localhost:5173/callback');
 
         if ($request->filled('error')) {
-            return redirect()->away($frontendCallback.'?error='.urlencode((string) $request->query('error')));
+            return redirect()->away($frontendCallback . '?error=' . urlencode((string) $request->query('error')));
         }
 
-        $state = $request->query('state');
-        $sessionState = $request->session()->pull('iarpi_oauth_state');
+        $token = $request->query('state');
+        $parts = explode('.', (string) $token);
 
-        if (! $state || ! $sessionState || ! hash_equals((string) $sessionState, (string) $state)) {
-            return redirect()->away($frontendCallback.'?error=invalid_state');
+        if (count($parts) !== 2) {
+            return redirect()->away($frontendCallback . '?error=invalid_state');
+        }
+
+        [$payload, $signature] = $parts;
+        $expectedSignature = hash_hmac('sha256', $payload, config('app.key'));
+
+        if (!hash_equals($expectedSignature, $signature)) {
+            return redirect()->away($frontendCallback . '?error=invalid_state');
+        }
+
+        $data = json_decode(base64_decode($payload), true);
+
+        if (!$data || !isset($data['ts'])) {
+            return redirect()->away($frontendCallback . '?error=invalid_state');
+        }
+
+        if (time() - $data['ts'] > 600) {
+            return redirect()->away($frontendCallback . '?error=state_expired');
         }
 
         $code = $request->query('code');
-
-        if (! $code) {
-            return redirect()->away($frontendCallback.'?error=missing_code');
+        if (!$code) {
+            return redirect()->away($frontendCallback . '?error=missing_code');
         }
 
         try {
@@ -62,17 +83,17 @@ class IarpiAuthController extends Controller
             Auth::login($user, true);
             $request->session()->regenerate();
         } catch (RuntimeException|ConnectionException $exception) {
-            return redirect()->away($frontendCallback.'?error='.urlencode($exception->getMessage()));
+            return redirect()->away($frontendCallback . '?error=' . urlencode($exception->getMessage()));
         }
 
-        return redirect()->away($frontendCallback.'?login=success');
+        return redirect()->away($frontendCallback . '?login=success');
     }
 
     public function me(Request $request): JsonResponse
     {
         $user = $request->user();
 
-        if (! $user) {
+        if (!$user) {
             return response()->json(['user' => null], 401);
         }
 
@@ -90,7 +111,6 @@ class IarpiAuthController extends Controller
     public function logout(Request $request): JsonResponse
     {
         Auth::logout();
-
         $request->session()->invalidate();
         $request->session()->regenerateToken();
 
@@ -114,13 +134,13 @@ class IarpiAuthController extends Controller
                 'client_secret' => config('services.iarpi.client_secret'),
             ]);
 
-        if (! $response->successful()) {
+        if (!$response->successful()) {
             throw new RuntimeException('token_exchange_failed');
         }
 
         $token = $response->json();
 
-        if (! is_array($token) || empty($token['access_token'])) {
+        if (!is_array($token) || empty($token['access_token'])) {
             throw new RuntimeException('missing_access_token');
         }
 
@@ -138,13 +158,13 @@ class IarpiAuthController extends Controller
             ->acceptJson()
             ->get($this->iarpiUrl('/api/method/frappe.integrations.oauth2.openid_profile'));
 
-        if (! $response->successful()) {
+        if (!$response->successful()) {
             throw new RuntimeException('profile_fetch_failed');
         }
 
         $profile = $response->json();
 
-        if (! is_array($profile)) {
+        if (!is_array($profile)) {
             throw new RuntimeException('invalid_profile_response');
         }
 
@@ -198,6 +218,6 @@ class IarpiAuthController extends Controller
 
     private function iarpiUrl(string $path): string
     {
-        return rtrim((string) config('services.iarpi.base_url'), '/').$path;
+        return rtrim((string) config('services.iarpi.base_url'), '/') . $path;
     }
 }
