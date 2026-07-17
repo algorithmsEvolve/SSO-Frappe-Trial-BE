@@ -10,7 +10,6 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Facades\Auth;
-use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
 use RuntimeException;
@@ -46,6 +45,7 @@ class IarpiAuthController extends Controller
             return redirect()->away($frontendCallback . '?error=' . urlencode((string) $request->query('error')));
         }
 
+        // Verify signed state token
         $token = $request->query('state');
         $parts = explode('.', (string) $token);
 
@@ -76,22 +76,35 @@ class IarpiAuthController extends Controller
         }
 
         try {
-            $token = $this->exchangeCodeForToken((string) $code);
-            $profile = $this->fetchProfile((string) $token['access_token']);
-            $user = $this->upsertIarpiUser($profile, $token);
+            $tokenData = $this->exchangeCodeForToken((string) $code);
+            $profile = $this->fetchProfile((string) $tokenData['access_token']);
+            $user = $this->upsertIarpiUser($profile, $tokenData);
 
-            Auth::login($user, true);
-            $request->session()->regenerate();
+            // Create signed auth token (no session dependency)
+            $authToken = $this->createAuthToken($user);
+
         } catch (RuntimeException|ConnectionException $exception) {
             return redirect()->away($frontendCallback . '?error=' . urlencode($exception->getMessage()));
         }
 
-        return redirect()->away($frontendCallback . '?login=success');
+        return redirect()->away($frontendCallback . '?login=success&token=' . urlencode($authToken));
     }
 
     public function me(Request $request): JsonResponse
     {
-        $user = $request->user();
+        $authToken = $this->extractAuthToken($request);
+
+        if (!$authToken) {
+            return response()->json(['user' => null], 401);
+        }
+
+        $tokenData = $this->verifyAuthToken($authToken);
+
+        if (!$tokenData) {
+            return response()->json(['user' => null], 401);
+        }
+
+        $user = User::find($tokenData['user_id']);
 
         if (!$user) {
             return response()->json(['user' => null], 401);
@@ -110,11 +123,70 @@ class IarpiAuthController extends Controller
 
     public function logout(Request $request): JsonResponse
     {
-        Auth::logout();
-        $request->session()->invalidate();
-        $request->session()->regenerateToken();
-
         return response()->json(['message' => 'Logged out']);
+    }
+
+    /**
+     * Create a signed auth token containing user ID + expiry.
+     */
+    private function createAuthToken(User $user): string
+    {
+        $payload = base64_encode(json_encode([
+            'user_id' => $user->id,
+            'email' => $user->email,
+            'ts' => time(),
+        ]));
+        $signature = hash_hmac('sha256', $payload, config('app.key'));
+
+        return $payload . '.' . $signature;
+    }
+
+    /**
+     * Verify and decode a signed auth token.
+     * Returns token data array or null if invalid/expired.
+     */
+    private function verifyAuthToken(string $token): ?array
+    {
+        $parts = explode('.', $token);
+
+        if (count($parts) !== 2) {
+            return null;
+        }
+
+        [$payload, $signature] = $parts;
+        $expectedSignature = hash_hmac('sha256', $payload, config('app.key'));
+
+        if (!hash_equals($expectedSignature, $signature)) {
+            return null;
+        }
+
+        $data = json_decode(base64_decode($payload), true);
+
+        if (!$data || !isset($data['user_id']) || !isset($data['ts'])) {
+            return null;
+        }
+
+        // Token expires after 7 days
+        if (time() - $data['ts'] > 7 * 24 * 3600) {
+            return null;
+        }
+
+        return $data;
+    }
+
+    /**
+     * Extract auth token from request (Authorization header or query param).
+     */
+    private function extractAuthToken(Request $request): ?string
+    {
+        // Try Authorization header first
+        $bearer = $request->bearerToken();
+        if ($bearer) {
+            return $bearer;
+        }
+
+        // Fallback to query param (for initial login redirect)
+        return $request->query('token');
     }
 
     /**
