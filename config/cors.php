@@ -18,6 +18,8 @@ return [
     'allowed_origins' => [
         'http://localhost:5173',
         'http://localhost:3000',
+        'https://sso-frappe-trial-fe.vercel.app',
+        env('FRONTEND_URL'),
     ],
 
     'allowed_origin_patterns' => [],
